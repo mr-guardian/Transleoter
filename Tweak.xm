@@ -26,7 +26,6 @@ static NSString *cycleTargetLanguage(void) {
     return nextLang;
 }
 
-// URL query parametreleri için güvenli percent-encoding (&, +, =, ?, # dahil)
 static NSString *strictURLEncode(NSString *input) {
     if (!input) return @"";
     NSMutableCharacterSet *allowed = [NSMutableCharacterSet alphanumericCharacterSet];
@@ -53,7 +52,7 @@ static void translateWithFallback(NSString *text, NSString *targetLang, void (^c
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
     [req setValue:@"Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15" forHTTPHeaderField:@"User-Agent"];
 
-    [[session dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+    NSURLSessionDataTask *task = [session dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
         if (error || !data) {
             completion(nil, nil, @"İnternet bağlantısı veya çeviri sunucusu hatası.");
             return;
@@ -81,7 +80,9 @@ static void translateWithFallback(NSString *text, NSString *targetLang, void (^c
             }
         }
         completion(nil, nil, @"Çeviri sonucu boş döndü.");
-    }] resume];
+    }];
+    [task resume];
+    [session finishTasksAndInvalidate];
 }
 
 static void translateText(NSString *text, NSString *targetLang, void (^completion)(NSString *translated, NSString *detectedLang, NSString *errorMsg)) {
@@ -106,7 +107,7 @@ static void translateText(NSString *text, NSString *targetLang, void (^completio
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
     [req setValue:@"Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15" forHTTPHeaderField:@"User-Agent"];
 
-    [[session dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+    NSURLSessionDataTask *task = [session dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
         if (error || !data) {
             translateWithFallback(text, targetLang, completion);
             return;
@@ -145,7 +146,9 @@ static void translateText(NSString *text, NSString *targetLang, void (^completio
         } else {
             translateWithFallback(text, targetLang, completion);
         }
-    }] resume];
+    }];
+    [task resume];
+    [session finishTasksAndInvalidate];
 }
 
 // MARK: - Apple Vision OCR
@@ -158,9 +161,16 @@ static void recognizeTextFromCGImage(CGImageRef cgImage, void (^completion)(NSSt
 
     CGImageRetain(cgImage);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        __block BOOL didComplete = NO;
+        void (^finishOnce)(NSString *, NSError *) = ^(NSString *text, NSError *err) {
+            if (didComplete) return;
+            didComplete = YES;
+            completion(text, err);
+        };
+
         VNRecognizeTextRequest *request = [[VNRecognizeTextRequest alloc] initWithCompletionHandler:^(VNRequest *req, NSError *err) {
             if (err || req.results.count == 0) {
-                completion(nil, err);
+                finishOnce(nil, err);
                 return;
             }
 
@@ -171,7 +181,6 @@ static void recognizeTextFromCGImage(CGImageRef cgImage, void (^completion)(NSSt
                 }
             }
 
-            // Yukarıdan aşağıya, aynı satırdakileri soldan sağa sırala
             NSArray<VNRecognizedTextObservation *> *sorted = [obsList sortedArrayUsingComparator:^NSComparisonResult(VNRecognizedTextObservation *a, VNRecognizedTextObservation *b) {
                 CGFloat ay = a.boundingBox.origin.y + a.boundingBox.size.height * 0.5;
                 CGFloat by = b.boundingBox.origin.y + b.boundingBox.size.height * 0.5;
@@ -195,7 +204,7 @@ static void recognizeTextFromCGImage(CGImageRef cgImage, void (^completion)(NSSt
             }
 
             NSString *joined = [lines componentsJoinedByString:@"\n"];
-            completion(joined, nil);
+            finishOnce(joined, nil);
         }];
 
         request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
@@ -212,7 +221,7 @@ static void recognizeTextFromCGImage(CGImageRef cgImage, void (^completion)(NSSt
         CGImageRelease(cgImage);
 
         if (performErr) {
-            completion(nil, performErr);
+            finishOnce(nil, performErr);
         }
     });
 }
@@ -234,7 +243,7 @@ static OCROverlayWindow *gOverlayWindow = nil;
         return hitView;
     }
     if (hitView == self || hitView == self.rootViewController.view) {
-        return nil; // Dokunmayı doğrudan alttaki uygulamaya geçir
+        return nil;
     }
     return hitView;
 }
@@ -258,7 +267,7 @@ static OCROverlayWindow *gOverlayWindow = nil;
 @property (nonatomic, strong) UILabel *resultHeaderLabel;
 @property (nonatomic, strong) UITextView *resultTextView;
 @property (nonatomic, strong) UIActivityIndicatorView *spinner;
-@property (nonatomic, strong) UIButton *copyButton;
+@property (nonatomic, strong) UIButton *actionCopyButton;
 @property (nonatomic, strong) UIImage *capturedScreenshot;
 @property (nonatomic, assign) CGPoint dragStartPoint;
 @property (nonatomic, copy) NSString *lastTranslatedText;
@@ -300,7 +309,7 @@ static OCROverlayWindow *gOverlayWindow = nil;
 
     self.floatingButton = [UIButton buttonWithType:UIButtonTypeCustom];
     self.floatingButton.frame = CGRectMake(startX, startY, btnSize, btnSize);
-    self.floatingButton.backgroundColor = [[UIColor colorWithRed:0.10 green:0.48 blue:0.95 alpha:0.86] copy];
+    self.floatingButton.backgroundColor = [UIColor colorWithRed:0.10 green:0.48 blue:0.95 alpha:0.86];
     [self.floatingButton setTitle:@"Çev" forState:UIControlStateNormal];
     [self.floatingButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     self.floatingButton.titleLabel.font = [UIFont boldSystemFontOfSize:13.0];
@@ -346,7 +355,7 @@ static OCROverlayWindow *gOverlayWindow = nil;
     }
 }
 
-// MARK: - Screen Capture (Tüm uygulama pencerelerini yakalar, overlay penceresini hariç tutar)
+// MARK: - Screen Capture
 
 - (UIImage *)captureAppScreen {
     UIWindowScene *targetScene = self.view.window.windowScene;
@@ -415,13 +424,11 @@ static OCROverlayWindow *gOverlayWindow = nil;
     self.selectionContainer.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [self.view addSubview:self.selectionContainer];
 
-    // Dondurulmuş kare
     self.frozenImageView = [[UIImageView alloc] initWithFrame:self.selectionContainer.bounds];
     self.frozenImageView.image = self.capturedScreenshot;
     self.frozenImageView.contentMode = UIViewContentModeScaleToFill;
     [self.selectionContainer addSubview:self.frozenImageView];
 
-    // Seçim alanı + karartma katmanı
     self.selectionCanvas = [[UIView alloc] initWithFrame:self.selectionContainer.bounds];
     self.selectionCanvas.backgroundColor = [UIColor clearColor];
     [self.selectionContainer addSubview:self.selectionCanvas];
@@ -444,7 +451,6 @@ static OCROverlayWindow *gOverlayWindow = nil;
     UIPanGestureRecognizer *drag = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleSelectionDrag:)];
     [self.selectionCanvas addGestureRecognizer:drag];
 
-    // Üst kontrol çubuğu (dokunma çakışmasını önlemek için selectionCanvas üzerinde ayrı katman)
     CGFloat topY = MAX(self.view.safeAreaInsets.top, 20.0) + 8.0;
     CGFloat barWidth = MIN(self.view.bounds.size.width - 24.0, 360.0);
     self.topBarView = [[UIView alloc] initWithFrame:CGRectMake((self.view.bounds.size.width - barWidth) * 0.5, topY, barWidth, 44.0)];
@@ -482,7 +488,6 @@ static OCROverlayWindow *gOverlayWindow = nil;
     [cancelBtn addTarget:self action:@selector(dismissAllOverlays) forControlEvents:UIControlEventTouchUpInside];
     [self.topBarView addSubview:cancelBtn];
 
-    // Alt ipucu etiketi
     self.hintLabel = [[UILabel alloc] initWithFrame:CGRectMake(24, CGRectGetMaxY(self.topBarView.frame) + 10.0, self.view.bounds.size.width - 48, 28)];
     self.hintLabel.text = @"Çevirmek istediğin yazının üzerini parmağınla çiz";
     self.hintLabel.textColor = [UIColor whiteColor];
@@ -575,8 +580,6 @@ static OCROverlayWindow *gOverlayWindow = nil;
     __weak typeof(self) weakSelf = self;
 
     recognizeTextFromCGImage(croppedCG, ^(NSString *recognizedText, NSError *ocrError) {
-        CGImageRelease(croppedCG);
-
         if (!recognizedText || recognizedText.length == 0) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 [weakSelf showResultWithHeader:@"Metin Bulunamadı"
@@ -602,6 +605,9 @@ static OCROverlayWindow *gOverlayWindow = nil;
             });
         });
     });
+
+    // recognizeTextFromCGImage kendi içinde senkron retain yaptığı için burada güvenle serbest bırakılır
+    CGImageRelease(croppedCG);
 }
 
 // MARK: - Result Card UI
@@ -661,16 +667,16 @@ static OCROverlayWindow *gOverlayWindow = nil;
     self.resultTextView.hidden = YES;
     [self.resultCard addSubview:self.resultTextView];
 
-    self.copyButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    self.copyButton.frame = CGRectMake(16, cardH - 50, cardW - 32, 38);
-    [self.copyButton setTitle:@"Çeviriyi Kopyala" forState:UIControlStateNormal];
-    [self.copyButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    self.copyButton.titleLabel.font = [UIFont boldSystemFontOfSize:14.0];
-    self.copyButton.backgroundColor = [UIColor colorWithRed:0.10 green:0.48 blue:0.95 alpha:1.0];
-    self.copyButton.layer.cornerRadius = 10.0;
-    self.copyButton.hidden = YES;
-    [self.copyButton addTarget:self action:@selector(copyTranslationTapped) forControlEvents:UIControlEventTouchUpInside];
-    [self.resultCard addSubview:self.copyButton];
+    self.actionCopyButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.actionCopyButton.frame = CGRectMake(16, cardH - 50, cardW - 32, 38);
+    [self.actionCopyButton setTitle:@"Çeviriyi Kopyala" forState:UIControlStateNormal];
+    [self.actionCopyButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    self.actionCopyButton.titleLabel.font = [UIFont boldSystemFontOfSize:14.0];
+    self.actionCopyButton.backgroundColor = [UIColor colorWithRed:0.10 green:0.48 blue:0.95 alpha:1.0];
+    self.actionCopyButton.layer.cornerRadius = 10.0;
+    self.actionCopyButton.hidden = YES;
+    [self.actionCopyButton addTarget:self action:@selector(handleCopyTranslationTapped) forControlEvents:UIControlEventTouchUpInside];
+    [self.resultCard addSubview:self.actionCopyButton];
 }
 
 - (void)showResultWithHeader:(NSString *)header body:(NSString *)body translated:(NSString *)translated {
@@ -680,14 +686,14 @@ static OCROverlayWindow *gOverlayWindow = nil;
     self.resultTextView.text = body;
     self.resultTextView.hidden = NO;
     self.lastTranslatedText = translated;
-    self.copyButton.hidden = (translated.length == 0);
+    self.actionCopyButton.hidden = (translated.length == 0);
 }
 
-- (void)copyTranslationTapped {
+- (void)handleCopyTranslationTapped {
     if (self.lastTranslatedText.length == 0) return;
     [UIPasteboard generalPasteboard].string = self.lastTranslatedText;
-    [self.copyButton setTitle:@"Kopyalandı ✓" forState:UIControlStateNormal];
-    self.copyButton.backgroundColor = [UIColor systemGreenColor];
+    [self.actionCopyButton setTitle:@"Kopyalandı ✓" forState:UIControlStateNormal];
+    self.actionCopyButton.backgroundColor = [UIColor systemGreenColor];
 }
 
 - (void)backdropTapped:(UITapGestureRecognizer *)tap {
@@ -752,7 +758,6 @@ static void setupOverlayIfNeeded(void) {
         setupOverlayIfNeeded();
     }];
 
-    // LiveContainer geç enjeksiyonu için ek güvenlik çağrısı
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         setupOverlayIfNeeded();
     });
